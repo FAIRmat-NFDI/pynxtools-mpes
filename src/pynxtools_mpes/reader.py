@@ -18,14 +18,18 @@
 """MPES reader implementation for the DataConverter."""
 
 import logging
+from dataclasses import dataclass
 from functools import reduce
+from importlib.resources import files
 from typing import Any
 
 import h5py
 import numpy as np
 import xarray as xr
 from pynxtools.dataconverter.readers.multi.reader import MultiFormatReader
-from pynxtools.dataconverter.readers.utils import parse_yml
+from pynxtools.dataconverter.readers.parsers.file_parser import FileParser
+from pynxtools.dataconverter.readers.parsers.parsed_data import ParsedData
+from pynxtools.dataconverter.readers.parsers.probe import FileProbe
 
 logger = logging.getLogger("pynxtools")
 
@@ -119,15 +123,14 @@ def h5_to_xarray(faddr: str, mode: str = "r") -> xr.DataArray:
                     f"ax{axis}"
                 ].attrs["unit"]
             except (KeyError, TypeError):
-                xarray[bin_names[axis]].attrs["unit"] = ""
-        try:
-            xarray.attrs["units"] = h5_file["binned"]["BinnedData"].attrs["units"]
-            xarray.attrs["long_name"] = h5_file["binned"]["BinnedData"].attrs[
-                "long_name"
-            ]
-        except (KeyError, TypeError):
-            xarray.attrs["units"] = ""
-            xarray.attrs["long_name"] = ""
+                # No unit in the file: leave it out instead of writing "".
+                pass
+        for name in ("units", "long_name"):
+            try:
+                xarray.attrs[name] = h5_file["binned"]["BinnedData"].attrs[name]
+            except (KeyError, TypeError):
+                # Not in the file: leave it out instead of writing "".
+                pass
 
         if metadata is not None:
             xarray.attrs["metadata"] = metadata
@@ -160,64 +163,77 @@ def rgetattr(obj, attr):
     return reduce(_getattr, [obj] + attr.split("."))
 
 
+@dataclass
+class BinnedData(ParsedData):
+    """What the parser read from a binned HDF5 file: one xarray.DataArray."""
+
+    xarray: xr.DataArray | None = None
+
+
+class BinnedHdf5Parser(FileParser):
+    """
+    Reads a binned HDF5 file: the binned data in the group ``binned``, one
+    dataset per axis in the group ``axes``, and the metadata in ``metadata``.
+
+    The file is recognized by the groups ``binned`` and ``axes`` at the top.
+    """
+
+    supported_file_extensions = (".h5", ".hdf5")
+
+    @classmethod
+    def matches_file(cls, probe: FileProbe) -> bool:
+        return {"binned", "axes"} <= probe.hdf5_root_keys
+
+    def _parse(self, probe: FileProbe, **options: Any) -> dict[str, ParsedData]:
+        return {"entry": BinnedData(xarray=h5_to_xarray(str(probe.path)))}
+
+
 class MPESReader(MultiFormatReader):
     """MPES-specific reader class"""
 
     supported_nxdls = ["NXmpes", "NXmpes_arpes"]
-    config_file: str | None = None
+    file_parsers = [BinnedHdf5Parser]
+    # The config of the NOMAD example is used when no config file is given.
+    parser_configs = {
+        BinnedHdf5Parser: files("pynxtools_mpes")
+        / "nomad/example_uploads/example/config_file.json"
+    }
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.eln_data = None
+        # The xarray given as a Python object, see handle_objects.
+        self.object_xarray: xr.DataArray | None = None
 
         self.extensions = {
             ".yml": self.handle_eln_file,
             ".yaml": self.handle_eln_file,
             ".json": self.set_config_file,
-            ".h5": self.handle_hdf5_file,
-            ".hdf5": self.handle_hdf5_file,
         }
 
-    def handle_hdf5_file(self, file_path: str) -> dict[str, Any]:
-        """Handle hdf5 file"""
-        self.data_xarray = h5_to_xarray(file_path)
-
-        return {}
-
-    def set_config_file(self, file_path: str) -> dict[str, Any]:
-        if self.config_file is not None:
-            logger.info(f"Config file already set. Skipping the new file {file_path}.")
-        self.config_file = file_path
-        return {}
-
-    def handle_eln_file(self, file_path: str) -> dict[str, Any]:
-        self.eln_data = parse_yml(
-            file_path,
-            parent_key="/ENTRY",
-        )
-
-        return {}
-
-    def get_eln_data(self, key: str, path: str) -> Any:
-        """Returns data from the given eln path."""
-        if self.eln_data is None:
-            return None
-
-        return self.eln_data.get(path)
+    @property
+    def data_xarray(self) -> xr.DataArray | None:
+        """
+        The xarray to write: the one read from the binned HDF5 file, or else
+        the one given as a Python object.
+        """
+        parsed_entry = self.current_parsed_entry()
+        if isinstance(parsed_entry, BinnedData) and parsed_entry.xarray is not None:
+            return parsed_entry.xarray
+        return self.object_xarray
 
     def handle_objects(self, objects: tuple[Any]) -> dict[str, Any]:
         if isinstance(objects, xr.DataArray):
             # Should normally be a tuple, but in the
             # past a single xarray object was passed.
             # This if-clause exists for backwards compatibility
-            self.data_xarray = objects
+            self.object_xarray = objects
             return {}
         if (
             isinstance(objects, tuple)
             and len(objects) > 0
             and isinstance(objects[0], xr.DataArray)
         ):
-            self.data_xarray = objects[0]
+            self.object_xarray = objects[0]
             return {}
 
         logger.info(
@@ -237,6 +253,9 @@ class MPESReader(MultiFormatReader):
             logger.warning(f"Incorrect axis name corresponding to the path {path}")
 
         except AttributeError:
+            # An axis without a unit: then no unit is written.
+            if path.endswith(".unit"):
+                return None
             logger.warning(
                 "Incorrect naming syntax or the xarray doesn't "
                 f"contain entry corresponding to the path {path}"
